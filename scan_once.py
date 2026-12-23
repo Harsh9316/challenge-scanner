@@ -28,13 +28,25 @@ def status(g, a, price, now):
     return "ready", ""
 
 
-def alert(g):
+def ticket(g, price):
+    """Entry, SL, TP and size as they should be typed into the platform."""
     m = E.MARKETS[g["market"]]
     f = lambda v: f"{v:,.{m['dp']}f}"
-    side, away, toward = ("BUY", "below", "above") if g["side"] == 1 else ("SELL", "above", "below")
-    push(f"{side} {m['name']} ({g['market']}) now",
-         f"Size {RISK / g['stop']:.{m['size_dp']}f} {m['unit']} for ${RISK:.0f} risk. Stop {f(g['stop'])} {away} your entry, target {f(2 * g['stop'])} {toward}. "
-         f"{E.SYSTEMS[g['system']]['name']}. Skip it if you already have 2 trades open.")
+    away, toward = ("below", "above") if g["side"] == 1 else ("above", "below")
+    size = RISK / g["stop"]
+    lines = [f"Entry: about {f(price)}",
+             f"SL: {f(price - g['side'] * g['stop'])} ({f(g['stop'])} {away} entry)",
+             f"TP: {f(price + 2 * g['side'] * g['stop'])} ({f(2 * g['stop'])} {toward} entry)",
+             f"Size: {size:.{m['size_dp']}f} {m['unit']} (about ${size * price:,.0f} position)",
+             f"Risk ${RISK:.0f} to make ${2 * RISK:.0f}. {E.SYSTEMS[g['system']]['name']}."]
+    if g["market"].startswith("X"):
+        lines.append("If your platform's price differs, keep the same SL and TP distances from your entry.")
+    return f"{'BUY' if g['side'] == 1 else 'SELL'} {m['name']} ({g['market']})", "\n".join(lines)
+
+
+def alert(g, price):
+    title, body = ticket(g, price)
+    push(title + " now", body + "\nSkip it if you already have 2 trades open.")
 
 
 def main():
@@ -76,7 +88,7 @@ def main():
             g["status"], g["why"] = status(g, markets[g["market"]][g["system"]], markets[g["market"]]["price"], now)
         if g.get("status") == "ready" and g["id"] not in sent and now - markets[g["market"]]["updated"] < 60:
             try:
-                alert(g)
+                alert(g, markets[g["market"]]["price"])
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
             except Exception as e:
                 failed = True
@@ -91,5 +103,7 @@ def main():
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        push("Test: phone alerts work", "You'll get one of these when there is a trade to place.", 4)
+        px = E.fetch("BTC")
+        title, body = ticket(dict(market="BTC", system="score", side=-1, stop=3 * E.atr(px["h4"])[-1]), px["h4"][-1][4])
+        push("TEST, not a real trade: " + title, body, 4)
     sys.exit(main())
