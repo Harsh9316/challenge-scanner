@@ -1,0 +1,45 @@
+# Paper test only. Separate from the real scan, so it can never delay or fail it.
+name: watch
+on:
+  workflow_run:
+    workflows: [scan]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: watch
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v5
+      - name: Anything new?
+        id: due
+        run: |
+          if git ls-remote --exit-code origin watch >/dev/null; then
+            git fetch -q --depth 1 origin watch && git show FETCH_HEAD:watch.json > watch.json
+          fi
+          echo "due=$(python3 watch_due.py)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        if: steps.due.outputs.due == 'yes'
+        with:
+          python-version: "3.12"
+      - name: Run the model
+        id: model
+        if: steps.due.outputs.due == 'yes'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SITE_URL: https://harsh9316.github.io/challenge-scanner/
+        run: |
+          pip install -q --only-binary :all: numpy==2.2.6 pandas==2.3.3
+          python watch.py
+      - name: Save the paper record
+        if: always() && (steps.model.outcome == 'success' || steps.model.outcome == 'failure')
+        run: |
+          [ -s watch.json ] || exit 0
+          mkdir /tmp/d && cp watch.json /tmp/d/ && cd /tmp/d
+          git init -q -b watch && git add watch.json
+          git -c user.name=scanner -c user.email=scanner@users.noreply.github.com commit -qm "Paper record"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" watch
