@@ -1,0 +1,38 @@
+name: scan
+on:
+  schedule:
+    - cron: "4-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Send a test phone alert
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: scan
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+      - name: Load the last results
+        run: |
+          if git ls-remote --exit-code origin data >/dev/null; then
+            git fetch -q --depth 1 origin data && git show FETCH_HEAD:data.json > data.json
+          fi
+      - name: Scan
+        id: scan
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SITE_URL: https://harsh9316.github.io/challenge-scanner/
+        run: python3 scan_once.py ${{ inputs.test && '--test' || '' }}
+      - name: Save the results
+        if: always() && steps.scan.outcome != 'skipped'
+        run: |
+          mkdir /tmp/d && cp data.json /tmp/d/ && cd /tmp/d
+          git init -q -b data && git add data.json
+          git -c user.name=scanner -c user.email=scanner@users.noreply.github.com commit -qm "Latest scan"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data

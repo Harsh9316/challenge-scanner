@@ -1,0 +1,145 @@
+"""Strategy rules and price feeds. Standard library only."""
+import json, time, urllib.request
+from datetime import datetime, timezone
+
+H4, DAY = 4 * 3600, 86400
+MARKETS = {
+    "XAU": dict(name="Gold", feed="GC=F", partner="XAG", unit="oz", dp=2, size_dp=2),
+    "XAG": dict(name="Silver", feed="SI=F", partner="XAU", unit="oz", dp=3, size_dp=1),
+    "BTC": dict(name="Bitcoin", feed="BTCUSDT", partner="ETH", unit="BTC", dp=1, size_dp=4),
+    "ETH": dict(name="Ethereum", feed="ETHUSDT", partner="BTC", unit="ETH", dp=2, size_dp=3),
+}
+SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY)}
+TRIGGER = 0.9
+
+
+def _get(url):
+    err = None
+    for i in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            return json.load(urllib.request.urlopen(req, timeout=12))
+        except Exception as e:
+            err = e
+            time.sleep(1 + i)
+    raise err
+
+
+def _binance(sym, interval):
+    rows = _get(f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={interval}&limit=1000")
+    return [(r[0] // 1000, *map(float, r[1:5])) for r in rows]
+
+
+def _yahoo(sym, interval, rng):
+    r = _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}")["chart"]["result"][0]
+    q = r["indicators"]["quote"][0]
+    return [b for b in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"]) if None not in b]
+
+
+def group(bars, size):
+    out = []
+    for t, o, h, l, c in bars:
+        k = t - t % size
+        if out and out[-1][0] == k:
+            p = out[-1]
+            out[-1] = (k, p[1], max(p[2], h), min(p[3], l), c)
+        else:
+            out.append((k, o, h, l, c))
+    return out
+
+
+def fetch(key):
+    """Return {'h4': bars, 'd1': bars}; the last bar of each may still be forming."""
+    f = MARKETS[key]["feed"]
+    if f.endswith("=F"):
+        daily = {}
+        for b in _yahoo(f, "1d", "5y"):
+            daily[b[0] - b[0] % DAY] = b
+        return dict(h4=group(_yahoo(f, "60m", "180d"), H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())])
+    return dict(h4=_binance(f, "4h"), d1=_binance(f, "1d"))
+
+
+def close_time(key, system, start):
+    """When a bar is final. Futures get extra time because the free feed is delayed."""
+    futures = MARKETS[key]["feed"].endswith("=F")
+    if system == "score":
+        return start + H4 + (12 * 60 if futures else 20)
+    return start + (22 * 3600 + 15 * 60 if futures else DAY + 20)
+
+
+def ema(x, alpha):
+    out = [x[0]]
+    for v in x[1:]:
+        out.append(alpha * v + (1 - alpha) * out[-1])
+    return out
+
+
+def atr(bars):
+    tr = [bars[0][2] - bars[0][3]]
+    for p, b in zip(bars, bars[1:]):
+        tr.append(max(b[2] - b[3], abs(b[2] - p[4]), abs(b[3] - p[4])))
+    return ema(tr, 1 / 14)
+
+
+def own_score(bars):
+    c, a, out = [b[4] for b in bars], atr(bars), []
+    for i in range(len(c)):
+        if i < 80 or a[i] <= 0:
+            out.append(None)
+            continue
+        out.append(sum(max(-2, min(2, (c[i] - c[i - k]) / (a[i] * k ** 0.5))) for k in (10, 20, 40, 80)) / 4)
+    return out
+
+
+def score_series(bars, partner):
+    """60% own score + 40% partner's latest score at or before the same bar."""
+    own, other, j, last, out = own_score(bars), own_score(partner), 0, None, []
+    for i, b in enumerate(bars):
+        while j < len(partner) and partner[j][0] <= b[0]:
+            last = other[j]
+            j += 1
+        out.append(None if own[i] is None or last is None else 0.6 * own[i] + 0.4 * last)
+    return out
+
+
+def score_signals(s):
+    out = [0]
+    for p, v in zip(s, s[1:]):
+        out.append(0 if p is None or v is None else 1 if v > TRIGGER >= p else -1 if v < -TRIGGER <= p else 0)
+    return out
+
+
+def breakout(bars):
+    """Per-bar (signal, trend, 20-day high, 20-day low); levels exclude the bar itself."""
+    c = [b[4] for b in bars]
+    e50, e200, out = ema(c, 2 / 51), ema(c, 2 / 201), []
+    for i in range(len(bars)):
+        if i < 200:
+            out.append((0, 0, None, None))
+            continue
+        hi, lo = max(b[2] for b in bars[i - 20:i]), min(b[3] for b in bars[i - 20:i])
+        trend = 1 if c[i] > e200[i] and e50[i] > e200[i] else -1 if c[i] < e200[i] and e50[i] < e200[i] else 0
+        out.append((1 if trend == 1 and c[i] > hi else -1 if trend == -1 and c[i] < lo else 0, trend, hi, lo))
+    return out
+
+
+def analyse(key, data, now):
+    """Evaluate both systems on finished bars only."""
+    m, p = data[key], data[MARKETS[key]["partner"]]
+    done = lambda k, s, bars: [b for b in bars if close_time(k, s, b[0]) <= now]
+    h, hp, d = done(key, "score", m["h4"]), done(MARKETS[key]["partner"], "score", p["h4"]), done(key, "breakout", m["d1"])
+    sc = score_series(h, hp)
+    br = breakout(d)
+    hi, lo = max(b[2] for b in d[-20:]), min(b[3] for b in d[-20:])
+    return dict(
+        price=m["h4"][-1][4], price_time=m["h4"][-1][0],
+        score=dict(signal=score_signals(sc)[-1], value=sc[-1], prev=sc[-2], atr=atr(h)[-1], bar=h[-1][0], close=h[-1][4],
+                   newer=m["h4"][-1][0] > h[-1][0]),
+        breakout=dict(signal=br[-1][0], trend=br[-1][1], high=hi, low=lo, atr=atr(d)[-1], bar=d[-1][0], close=d[-1][4],
+                      newer=m["d1"][-1][0] > d[-1][0]),
+        chart=[[b[0], b[4]] for b in m["h4"][-120:]],
+    )
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
