@@ -22,6 +22,7 @@ jobs:
         run: |
           if git ls-remote --exit-code origin data >/dev/null; then
             git fetch -q --depth 1 origin data && git show FETCH_HEAD:data.json > data.json
+            git show FETCH_HEAD:watch.json > watch.json 2>/dev/null || rm -f watch.json
           fi
       - name: Scan
         id: scan
@@ -32,7 +33,30 @@ jobs:
       - name: Save the results
         if: always() && steps.scan.outcome != 'skipped'
         run: |
-          mkdir /tmp/d && cp data.json /tmp/d/ && cd /tmp/d
-          git init -q -b data && git add data.json
+          mkdir /tmp/d && cp data.json /tmp/d/
+          if [ -s watch.json ]; then cp watch.json /tmp/d/; fi
+          cd /tmp/d && git init -q -b data && git add .
           git -c user.name=scanner -c user.email=scanner@users.noreply.github.com commit -qm "Latest scan"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data
+      # Paper test only. Runs after the real alerts are sent and saved, and can never fail the scan.
+      - name: Watch-only model
+        id: watch
+        if: always() && steps.scan.outcome != 'skipped'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          SITE_URL: https://harsh9316.github.io/challenge-scanner/
+        run: |
+          if [ "$(python3 watch_due.py)" != yes ]; then echo "nothing new"; exit 0; fi
+          echo "ran=yes" >> "$GITHUB_OUTPUT"
+          python3 -m venv /tmp/v && /tmp/v/bin/pip install -q numpy==2.2.6 pandas==2.3.3
+          /tmp/v/bin/python watch.py
+      - name: Save the paper record
+        if: always() && steps.watch.outputs.ran == 'yes'
+        continue-on-error: true
+        run: |
+          [ -s watch.json ] && cp watch.json /tmp/d/ && cd /tmp/d && git add .
+          git diff --cached --quiet && exit 0
+          git -c user.name=scanner -c user.email=scanner@users.noreply.github.com commit -qm "Paper record"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data

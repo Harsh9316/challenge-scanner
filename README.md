@@ -4,3 +4,5 @@ Scans gold, silver, BTC and ETH about every 10 minutes with GitHub Actions, send
 - `engine.py`: strategy rules and price feeds. `scan_once.py`: one scan. `docs/index.html`: the dashboard. Results are saved on the `data` branch.
 - The alert channel is the repository secret `NTFY_TOPIC`. Trades and balance stay in the browser and are never uploaded.
 - It never places trades. Not financial advice.
+
+`watch.py` is a paper test of a learned model (`model.json`). It runs after the real scan, its alerts start with WATCH ONLY, and its record is `watch.json` on the `data` branch.
