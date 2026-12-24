@@ -1,8 +1,10 @@
 """Strategy rules and price feeds. Standard library only."""
 import json, time, urllib.request
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
-H4, DAY = 4 * 3600, 86400
+HOUR, H4, DAY = 3600, 4 * 3600, 86400
+NEW_YORK, INDIA = ZoneInfo("America/New_York"), ZoneInfo("Asia/Kolkata")
 MARKETS = {
     "XAU": dict(name="Gold", feed="GC=F", partner="XAG", unit="oz", dp=2, size_dp=2),
     "XAG": dict(name="Silver", feed="SI=F", partner="XAU", unit="oz", dp=3, size_dp=1),
@@ -30,8 +32,15 @@ def _binance(sym, interval):
     return [(r[0] // 1000, *map(float, r[1:5])) for r in rows]
 
 
+def _chart(sym, interval, rng):
+    return _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}")["chart"]["result"][0]
+
+
 def _yahoo(sym, interval, rng):
-    r = _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}")["chart"]["result"][0]
+    return _bars(_chart(sym, interval, rng))
+
+
+def _bars(r):
     q = r["indicators"]["quote"][0]
     return [b for b in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"]) if None not in b]
 
@@ -48,14 +57,40 @@ def group(bars, size):
     return out
 
 
+def futures_open(t):
+    """Is the hour starting at t inside normal gold and silver trading hours (Sunday 18:00 to Friday 17:00 New York, minus 17:00-18:00)?"""
+    d = datetime.fromtimestamp(t, NEW_YORK)
+    w, h = d.weekday(), d.hour
+    return h != 17 and (w < 4 or (w == 4 and h < 17) or (w == 6 and h >= 18))
+
+
+def missing_since(bars, now):
+    """Start of the first trading hour with no price, from the latest finished 4-hour candle onwards, or None if prices are complete.
+
+    Hours still inside the feed's normal delay are ignored, except the one right after the finished candle: it proves the candle is complete.
+    """
+    have = {b[0] - b[0] % HOUR for b in bars}
+    start = int(now - 12 * 60) // H4 * H4 - H4
+    while not any(futures_open(start + i * HOUR) for i in range(4)):      # weekend: go back to the last candle that traded
+        start -= H4
+    for t in range(start, int(now), HOUR):
+        due = t == start + H4 or t + HOUR + 15 * 60 <= now
+        if due and futures_open(t) and t not in have:
+            return t
+    return None
+
+
 def fetch(key):
-    """Return {'h4': bars, 'd1': bars}; the last bar of each may still be forming."""
+    """Return {'h4': bars, 'd1': bars}; the last bar of each may still be forming. Futures add 'held' (see missing_since) and the live 'quote'."""
     f = MARKETS[key]["feed"]
     if f.endswith("=F"):
         daily = {}
         for b in _yahoo(f, "1d", "5y"):
             daily[b[0] - b[0] % DAY] = b
-        return dict(h4=group(_yahoo(f, "60m", "180d"), H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())])
+        r = _chart(f, "60m", "180d")
+        hours = _bars(r)
+        return dict(h4=group(hours, H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())], held=missing_since(hours, time.time()),
+                    quote=r["meta"].get("regularMarketPrice"))
     return dict(h4=_binance(f, "4h"), d1=_binance(f, "1d"))
 
 
@@ -131,14 +166,20 @@ def analyse(key, data, now):
     sc = score_series(h, hp)
     br = breakout(d)
     hi, lo = max(b[2] for b in d[-20:]), min(b[3] for b in d[-20:])
+    gaps = [x["held"] for x in (m, p) if x.get("held")]                   # the score uses both markets, so a gap in either holds both
     return dict(
-        price=m["h4"][-1][4], price_time=m["h4"][-1][0],
+        held=min(gaps) if gaps else None,
+        price=(gaps and m.get("quote")) or m["h4"][-1][4], price_time=m["h4"][-1][0],
         score=dict(signal=score_signals(sc)[-1], value=sc[-1], prev=sc[-2], atr=atr(h)[-1], bar=h[-1][0], close=h[-1][4],
                    newer=m["h4"][-1][0] > h[-1][0]),
         breakout=dict(signal=br[-1][0], trend=br[-1][1], high=hi, low=lo, atr=atr(d)[-1], bar=d[-1][0], close=d[-1][4],
                       newer=m["d1"][-1][0] > d[-1][0]),
         chart=[[b[0], b[4]] for b in m["h4"][-120:]],
     )
+
+
+def held_text(since):
+    return f"Prices have been missing since about {datetime.fromtimestamp(since, INDIA).strftime('%-I:%M %p on %-d %b')} (India time)."
 
 
 def iso(t):

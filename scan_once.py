@@ -7,6 +7,7 @@ OUT = os.environ.get("DATA_FILE", "data.json")
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 SITE = os.environ.get("SITE_URL", "")
 RISK, MAX_DRIFT = 100.0, 0.25
+HELD, HELD_WARN = "held-metals", 2 * 3600      # warn once a price gap has lasted this long
 
 
 def push(title, body, priority=5):
@@ -19,9 +20,11 @@ def push(title, body, priority=5):
     urllib.request.urlopen(req, timeout=15).read()
 
 
-def status(g, a, price, now):
+def status(g, a, price, now, held=None):
     if a["bar"] != g["bar"] or (now > g["closed"] + E.H4 and a["newer"]):
         return "expired", "The entry window has closed."
+    if held:
+        return "blocked", "On hold: " + E.held_text(held)
     drift = g["side"] * (price - g["price"]) / g["stop"]
     if abs(drift) > MAX_DRIFT:
         return "moved", f"Price is {abs(drift):.2f}R away from the signal. Don't chase it."
@@ -80,12 +83,13 @@ def main():
             r = markets[k] = {**E.analyse(k, data, now), "updated": now}
             for sy, cfg in E.SYSTEMS.items():
                 a, gid = r[sy], f"{k}-{sy}-{r[sy]['bar']}"
-                if a["signal"] and not any(g["id"] == gid for g in signals):
+                if a["signal"] and not r["held"] and not any(g["id"] == gid for g in signals):
                     signals.insert(0, dict(id=gid, market=k, system=sy, side=a["signal"], bar=a["bar"], closed=E.close_time(k, sy, a["bar"]),
                                            price=a["close"], stop=cfg["stop_atr"] * a["atr"], seen=now))
     for g in signals:
         if g["market"] in markets:
-            g["status"], g["why"] = status(g, markets[g["market"]][g["system"]], markets[g["market"]]["price"], now)
+            g["status"], g["why"] = status(g, markets[g["market"]][g["system"]], markets[g["market"]]["price"], now,
+                                           markets[g["market"]].get("held"))
         if g.get("status") == "ready" and g["id"] not in sent and now - markets[g["market"]]["updated"] < 60:
             try:
                 alert(g, markets[g["market"]]["price"])
@@ -93,11 +97,24 @@ def main():
             except Exception as e:
                 failed = True
                 print("push failed:", type(e).__name__, flush=True)
+    if "Gold and silver" not in errors:
+        held = markets["XAU"].get("held")
+        try:
+            if held and now - held > HELD_WARN and HELD not in sent:
+                push("Gold and silver signals are on hold", E.held_text(held) + " Signals restart on their own when prices are complete again. "
+                     "This is normal on a US market holiday. Bitcoin and Ethereum are not affected.", 4)
+                sent[HELD] = now
+            elif not held and HELD in sent:
+                push("Gold and silver signals are back on", "Prices are complete again. Nothing to do.", 3)
+                del sent[HELD]
+        except Exception as e:
+            failed = True
+            print("push failed:", type(e).__name__, flush=True)
     sent = {k: t for k, t in sent.items() if now - t < 40 * 86400}
     with open(OUT, "w") as f:
         json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent,
                        meta=E.MARKETS, systems=E.SYSTEMS, trigger=E.TRIGGER), f)
-    print("scanned", {k: round(m["score"]["value"], 2) for k, m in markets.items()}, "signals", [(g["id"], g.get("status")) for g in signals[:4]], "errors", errors)
+    print("scanned", {k: round(m["score"]["value"], 2) for k, m in markets.items()}, "signals", [(g["id"], g.get("status")) for g in signals[:4]], "errors", errors, "held", [k for k, m in markets.items() if m.get("held")])
     return 1 if failed or len(errors) == 2 else 0
 
 
