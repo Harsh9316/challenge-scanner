@@ -13,8 +13,8 @@ MARKETS = {
 }
 SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY)}
 TRIGGER = 0.9
-# Fair Value Gap trades join the plan late, when running out of time is the bigger danger. Start: 9 Jan 2027, 00:00 India time.
-FVG = dict(name="4-hour FVG", start=int(datetime(2027, 1, 9, tzinfo=INDIA).timestamp()), target=4, valid=96 * HOUR, fresh=2 * HOUR)
+# Fair Value Gap trades run next to the plan to cut the chance of running out of time. Start: 28 Dec 2026, chosen by the user.
+FVG = dict(name="4-hour FVG", start=int(datetime(2026, 12, 28, tzinfo=INDIA).timestamp()), target=4, valid=96 * HOUR, fresh=2 * HOUR)
 NAMES = {**SYSTEMS, "fvg": dict(name=FVG["name"], bar=H4)}
 
 
