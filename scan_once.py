@@ -21,7 +21,10 @@ def push(title, body, priority=5):
 
 
 def status(g, a, price, now, held=None):
-    if a["bar"] != g["bar"] or (now > g["closed"] + E.H4 and a["newer"]):
+    if g["system"] == "fvg":
+        if now > g["closed"] + E.FVG["fresh"] + 1800:
+            return "expired", "The entry window has closed."
+    elif a["bar"] != g["bar"] or (now > g["closed"] + E.H4 and a["newer"]):
         return "expired", "The entry window has closed."
     if held:
         return "blocked", "On hold: " + E.held_text(held)
@@ -36,12 +39,14 @@ def ticket(g, price):
     m = E.MARKETS[g["market"]]
     f = lambda v: f"{v:,.{m['dp']}f}"
     away, toward = ("below", "above") if g["side"] == 1 else ("above", "below")
-    size = RISK / g["stop"]
+    size, goal = RISK / g["stop"], g.get("target", 2)
     lines = [f"Entry: about {f(price)}",
              f"SL: {f(price - g['side'] * g['stop'])} ({f(g['stop'])} {away} entry)",
-             f"TP: {f(price + 2 * g['side'] * g['stop'])} ({f(2 * g['stop'])} {toward} entry)",
+             f"TP: {f(price + goal * g['side'] * g['stop'])} ({f(goal * g['stop'])} {toward} entry)",
              f"Size: {size:.{m['size_dp']}f} {m['unit']} (about ${size * price:,.0f} position)",
-             f"Risk ${RISK:.0f} to make ${2 * RISK:.0f}. {E.SYSTEMS[g['system']]['name']}."]
+             f"Risk ${RISK:.0f} to make ${goal * RISK:.0f}. {E.NAMES[g['system']]['name']}."]
+    if g["system"] == "fvg":
+        lines.append("Close everything as soon as your equity reaches $5,255. Don't wait for TP.")
     if g["market"].startswith("X"):
         lines.append("If your platform's price differs, keep the same SL and TP distances from your entry.")
     return f"{'BUY' if g['side'] == 1 else 'SELL'} {m['name']} ({g['market']})", "\n".join(lines)
@@ -58,6 +63,7 @@ def main():
         with open(OUT) as f:
             old = json.load(f)
     now, failed = time.time(), False
+    fvg_open = old.get("fvg_open", {})               # alerted FVG trades still running, so each market has one at a time
     signals, sent, markets, errors = old.get("signals", []), old.get("sent", {}), old.get("markets", {}), {}
     down = old.get("down", {})
 
@@ -86,14 +92,24 @@ def main():
                 if a["signal"] and not r["held"] and not any(g["id"] == gid for g in signals):
                     signals.insert(0, dict(id=gid, market=k, system=sy, side=a["signal"], bar=a["bar"], closed=E.close_time(k, sy, a["bar"]),
                                            price=a["close"], stop=cfg["stop_atr"] * a["atr"], seen=now))
+            if k in fvg_open and E.fvg_closed(fvg_open[k], data[k]["h1"]):
+                del fvg_open[k]
+            if not r["held"] and k not in fvg_open:
+                for g in E.fvg_touches(k, data, now):
+                    if not any(x["id"] == g["id"] for x in signals):
+                        signals.insert(0, dict(g, seen=now))
     for g in signals:
         if g["market"] in markets:
-            g["status"], g["why"] = status(g, markets[g["market"]][g["system"]], markets[g["market"]]["price"], now,
+            g["status"], g["why"] = status(g, markets[g["market"]].get(g["system"]), markets[g["market"]]["price"], now,
                                            markets[g["market"]].get("held"))
+        if g["system"] == "fvg" and g["market"] in fvg_open and g["id"] not in sent and g.get("status") == "ready":
+            g["status"], g["why"] = "blocked", "An earlier FVG trade is still running in this market."
         if g.get("status") == "ready" and g["id"] not in sent and now - markets[g["market"]]["updated"] < 60:
             try:
                 alert(g, markets[g["market"]]["price"])
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
+                if g["system"] == "fvg":
+                    fvg_open[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g["target"], t=int(now) // E.HOUR * E.HOUR + E.HOUR)
             except Exception as e:
                 failed = True
                 print("push failed:", type(e).__name__, flush=True)
@@ -112,8 +128,8 @@ def main():
             print("push failed:", type(e).__name__, flush=True)
     sent = {k: t for k, t in sent.items() if now - t < 40 * 86400}
     with open(OUT, "w") as f:
-        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent,
-                       meta=E.MARKETS, systems=E.SYSTEMS, trigger=E.TRIGGER), f)
+        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, fvg_open=fvg_open, fvg_start=E.FVG["start"],
+                       meta=E.MARKETS, systems=E.NAMES, trigger=E.TRIGGER), f)
     print("scanned", {k: round(m["score"]["value"], 2) for k, m in markets.items()}, "signals", [(g["id"], g.get("status")) for g in signals[:4]], "errors", errors, "held", [k for k, m in markets.items() if m.get("held")])
     return 1 if failed or len(errors) == 2 else 0
 

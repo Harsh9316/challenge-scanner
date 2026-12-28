@@ -13,6 +13,9 @@ MARKETS = {
 }
 SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY)}
 TRIGGER = 0.9
+# Fair Value Gap trades join the plan late, when running out of time is the bigger danger. Start: 9 Jan 2027, 00:00 India time.
+FVG = dict(name="4-hour FVG", start=int(datetime(2027, 1, 9, tzinfo=INDIA).timestamp()), target=4, valid=96 * HOUR, fresh=2 * HOUR)
+NAMES = {**SYSTEMS, "fvg": dict(name=FVG["name"], bar=H4)}
 
 
 def _get(url):
@@ -27,8 +30,8 @@ def _get(url):
     raise err
 
 
-def _binance(sym, interval):
-    rows = _get(f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={interval}&limit=1000")
+def _binance(sym, interval, limit=1000):
+    rows = _get(f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval={interval}&limit={limit}")
     return [(r[0] // 1000, *map(float, r[1:5])) for r in rows]
 
 
@@ -89,9 +92,9 @@ def fetch(key):
             daily[b[0] - b[0] % DAY] = b
         r = _chart(f, "60m", "180d")
         hours = _bars(r)
-        return dict(h4=group(hours, H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())], held=missing_since(hours, time.time()),
+        return dict(h4=group(hours, H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())], held=missing_since(hours, time.time()), h1=hours[-200:],
                     quote=r["meta"].get("regularMarketPrice"))
-    return dict(h4=_binance(f, "4h"), d1=_binance(f, "1d"))
+    return dict(h4=_binance(f, "4h"), d1=_binance(f, "1d"), h1=_binance(f, "1h", 200))
 
 
 def close_time(key, system, start):
@@ -156,6 +159,40 @@ def breakout(bars):
         trend = 1 if c[i] > e200[i] and e50[i] > e200[i] else -1 if c[i] < e200[i] and e50[i] < e200[i] else 0
         out.append((1 if trend == 1 and c[i] > hi else -1 if trend == -1 and c[i] < lo else 0, trend, hi, lo))
     return out
+
+
+def fvg_orders(bars):
+    """Gaps left by 3-candle moves on the trend side of the 200-candle average: (time known, side, entry level, stop distance)."""
+    a, e, out = atr(bars), ema([b[4] for b in bars], 2 / 201), []
+    for i in range(340, len(bars)):
+        (_, _, h0, l0, _), (_, _, h1, l1, _), (t, _, h, l, c) = bars[i - 2:i + 1]
+        for side in (1, -1):
+            gap = l - h0 if side == 1 else l0 - h
+            if gap > 0.1 * a[i] and side * (c - e[i]) > 0:
+                level = l if side == 1 else h
+                far = (min(l0, l1) if side == 1 else max(h0, h1)) - side * 0.1 * a[i]
+                out.append((t + H4, side, level, max(side * (level - far), 0.5 * a[i])))
+    return out
+
+
+def fvg_touches(key, data, now):
+    """FVG levels that price has just reached for the first time, newest gap first."""
+    m, out = data[key], []
+    done = [b for b in m["h4"] if close_time(key, "score", b[0]) <= now]
+    for t, side, level, stop in fvg_orders(done):
+        if t + FVG["valid"] <= now:
+            continue
+        hit = next((b[0] for b in m["h1"] if t <= b[0] < t + FVG["valid"] and (b[3] <= level if side == 1 else b[2] >= level)), None)
+        if hit is not None and hit > now - FVG["fresh"] and hit >= FVG["start"]:
+            out.append(dict(id=f"{key}-fvg-{t}-{side}", market=key, system="fvg", side=side, bar=t, closed=hit, price=level, stop=stop, target=FVG["target"]))
+    return out[::-1]
+
+
+def fvg_closed(trade, bars):
+    """Has an alerted FVG trade reached its stop or target since the hour it was sent?"""
+    s, en, r = trade["side"], trade["entry"], trade["stop"]
+    return any((b[3] <= en - r or b[2] >= en + trade["target"] * r) if s == 1 else (b[2] >= en + r or b[3] <= en - trade["target"] * r)
+               for b in bars if b[0] >= trade["t"])
 
 
 def analyse(key, data, now):
