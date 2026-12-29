@@ -6,7 +6,7 @@ import engine as E
 OUT = os.environ.get("DATA_FILE", "data.json")
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 SITE = os.environ.get("SITE_URL", "")
-RISK, MAX_DRIFT = 100.0, 0.25
+RISK, MAX_DRIFT, BEGIN = 100.0, 0.25, 5000
 CLOSE_AT = 5405          # Level 2: pass at $5,400 plus a $5 buffer
 HELD, HELD_WARN = "held-metals", 2 * 3600      # warn once a price gap has lasted this long
 
@@ -38,18 +38,20 @@ def status(g, a, price, now, held=None):
 def ticket(g, price):
     """Entry, SL, TP and size as they should be typed into the platform."""
     m, o = E.MARKETS[g["market"]], E.order(g, price, RISK)
+    half = E.order(g, price, RISK / 2)
     f = lambda v: f"{v:,.{m['dp']}f}"
     goal = g.get("target", 2)
     tp_sign, sl_sign = ("+", "-") if g["side"] == 1 else ("-", "+")
     lines = [f"Margin: Isolated, {o['lev']}x",
              "Order: Market",
              f"Side: {o['side']}",
-             f"Size: {o['size']:.{m['size_dp']}f} {m['unit']}",
+             f"Size: {o['size']:.{m['size_dp']}f} {m['unit']} (${RISK:.0f} risk)",
+             f"If your balance is below ${BEGIN - RISK / 2:,.0f}: {half['size']:.{m['size_dp']}f} {m['unit']} (${RISK / 2:.0f} risk)",
              f"Take profit: {f(o['tp'])}",
              f"Stop loss: {f(o['sl'])}",
              "",
              f"Those prices are for an entry at {f(price)}. If yours differs: TP = entry {tp_sign} {f(goal * g['stop'])}, SL = entry {sl_sign} {f(g['stop'])}.",
-             f"Check: order value about ${o['value']:,.0f}, margin about ${o['margin']:,.0f}.",
+             f"Check at full size: order value about ${o['value']:,.0f}, margin about ${o['margin']:,.0f}.",
              f"Risk ${RISK:.0f} to make ${goal * RISK:.0f}. {E.NAMES[g['system']]['name']}."]
     if g["system"] == "fvg":
         lines.append(f"Close everything as soon as your equity reaches ${CLOSE_AT:,}, even if TP isn't hit.")

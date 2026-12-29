@@ -15,7 +15,7 @@ MARKETS = {
 SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY)}
 TRIGGER = 0.9
 # Fair Value Gap trades run next to the plan to cut the chance of running out of time. Start: 28 Dec 2026, chosen by the user.
-FVG = dict(name="4-hour FVG", start=int(datetime(2026, 12, 28, tzinfo=INDIA).timestamp()), target=4, valid=96 * HOUR, fresh=2 * HOUR)
+FVG = dict(name="4-hour FVG", start=int(datetime(2026, 12, 28, tzinfo=INDIA).timestamp()), target=4, valid=96 * HOUR, fresh=2 * HOUR, min_stop=1)
 NAMES = {**SYSTEMS, "fvg": dict(name=FVG["name"], bar=H4)}
 
 
@@ -172,7 +172,9 @@ def fvg_orders(bars):
             if gap > 0.1 * a[i] and side * (c - e[i]) > 0:
                 level = l if side == 1 else h
                 far = (min(l0, l1) if side == 1 else max(h0, h1)) - side * 0.1 * a[i]
-                out.append((t + H4, side, level, max(side * (level - far), 0.5 * a[i])))
+                stop = side * (level - far)
+                if stop >= FVG["min_stop"] * a[i]:       # tighter stops lost money in tests: normal noise hits them
+                    out.append((t + H4, side, level, stop))
     return out
 
 
@@ -218,6 +220,11 @@ def analyse(key, data, now):
 
 def held_text(since):
     return f"Prices have been missing since about {datetime.fromtimestamp(since, INDIA).strftime('%-I:%M %p on %-d %b')} (India time)."
+
+
+def risk_now(balance, begin, risk):
+    """Half risk while the closed balance is more than half a trade below the start, so a losing run leaves more attempts."""
+    return risk / 2 if balance < begin - risk / 2 else risk
 
 
 def order(g, price, risk):
