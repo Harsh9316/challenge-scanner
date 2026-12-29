@@ -5,11 +5,12 @@ from zoneinfo import ZoneInfo
 
 HOUR, H4, DAY = 3600, 4 * 3600, 86400
 NEW_YORK, INDIA = ZoneInfo("America/New_York"), ZoneInfo("Asia/Kolkata")
+# lev is the highest leverage the platform offers in that market.
 MARKETS = {
-    "XAU": dict(name="Gold", feed="GC=F", partner="XAG", unit="oz", dp=2, size_dp=2),
-    "XAG": dict(name="Silver", feed="SI=F", partner="XAU", unit="oz", dp=3, size_dp=1),
-    "BTC": dict(name="Bitcoin", feed="BTCUSDT", partner="ETH", unit="BTC", dp=1, size_dp=4),
-    "ETH": dict(name="Ethereum", feed="ETHUSDT", partner="BTC", unit="ETH", dp=2, size_dp=3),
+    "XAU": dict(name="Gold", feed="GC=F", partner="XAG", unit="XAU", dp=2, size_dp=2, lev=20),
+    "XAG": dict(name="Silver", feed="SI=F", partner="XAU", unit="XAG", dp=3, size_dp=1, lev=5),
+    "BTC": dict(name="Bitcoin", feed="BTCUSDT", partner="ETH", unit="BTC", dp=1, size_dp=4, lev=10),
+    "ETH": dict(name="Ethereum", feed="ETHUSDT", partner="BTC", unit="ETH", dp=2, size_dp=3, lev=8),
 }
 SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY)}
 TRIGGER = 0.9
@@ -217,6 +218,18 @@ def analyse(key, data, now):
 
 def held_text(since):
     return f"Prices have been missing since about {datetime.fromtimestamp(since, INDIA).strftime('%-I:%M %p on %-d %b')} (India time)."
+
+
+def order(g, price, risk):
+    """What to type into the platform's order form for signal g at this price.
+
+    Leverage only sets the margin, not the risk. It is lowered for wide stops so that liquidation stays about twice as far away as the stop loss.
+    """
+    m, goal = MARKETS[g["market"]], g.get("target", 2)
+    size = round(risk / g["stop"], m["size_dp"])
+    lev = max(1, min(m["lev"], int(0.5 * price / g["stop"])))
+    return dict(side="Buy / Long" if g["side"] == 1 else "Sell / Short", lev=lev, size=size, value=size * price, margin=size * price / lev,
+                tp=price + goal * g["side"] * g["stop"], sl=price - g["side"] * g["stop"])
 
 
 def iso(t):

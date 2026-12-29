@@ -36,19 +36,22 @@ def status(g, a, price, now, held=None):
 
 def ticket(g, price):
     """Entry, SL, TP and size as they should be typed into the platform."""
-    m = E.MARKETS[g["market"]]
+    m, o = E.MARKETS[g["market"]], E.order(g, price, RISK)
     f = lambda v: f"{v:,.{m['dp']}f}"
-    away, toward = ("below", "above") if g["side"] == 1 else ("above", "below")
-    size, goal = RISK / g["stop"], g.get("target", 2)
-    lines = [f"Entry: about {f(price)}",
-             f"SL: {f(price - g['side'] * g['stop'])} ({f(g['stop'])} {away} entry)",
-             f"TP: {f(price + goal * g['side'] * g['stop'])} ({f(goal * g['stop'])} {toward} entry)",
-             f"Size: {size:.{m['size_dp']}f} {m['unit']} (about ${size * price:,.0f} position)",
+    goal = g.get("target", 2)
+    tp_sign, sl_sign = ("+", "-") if g["side"] == 1 else ("-", "+")
+    lines = [f"Margin: Isolated, {o['lev']}x",
+             "Order: Market",
+             f"Side: {o['side']}",
+             f"Size: {o['size']:.{m['size_dp']}f} {m['unit']}",
+             f"Take profit: {f(o['tp'])}",
+             f"Stop loss: {f(o['sl'])}",
+             "",
+             f"Those prices are for an entry at {f(price)}. If yours differs: TP = entry {tp_sign} {f(goal * g['stop'])}, SL = entry {sl_sign} {f(g['stop'])}.",
+             f"Check: order value about ${o['value']:,.0f}, margin about ${o['margin']:,.0f}.",
              f"Risk ${RISK:.0f} to make ${goal * RISK:.0f}. {E.NAMES[g['system']]['name']}."]
     if g["system"] == "fvg":
         lines.append("Close everything as soon as your equity reaches $5,255. Don't wait for TP.")
-    if g["market"].startswith("X"):
-        lines.append("If your platform's price differs, keep the same SL and TP distances from your entry.")
     return f"{'BUY' if g['side'] == 1 else 'SELL'} {m['name']} ({g['market']})", "\n".join(lines)
 
 
