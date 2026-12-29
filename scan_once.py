@@ -2,12 +2,12 @@
 import json, os, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import engine as E
+import mfp as P
 
 OUT = os.environ.get("DATA_FILE", "data.json")
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 SITE = os.environ.get("SITE_URL", "")
 RISK, MAX_DRIFT, BEGIN = 100.0, 0.25, 5000
-CLOSE_AT = 5405          # Level 2: pass at $5,400 plus a $5 buffer
 HELD, HELD_WARN = "held-metals", 2 * 3600      # warn once a price gap has lasted this long
 
 
@@ -35,32 +35,75 @@ def status(g, a, price, now, held=None):
     return "ready", ""
 
 
-def ticket(g, price):
-    """Entry, SL, TP and size as they should be typed into the platform."""
-    m, o = E.MARKETS[g["market"]], E.order(g, price, RISK)
-    half = E.order(g, price, RISK / 2)
+def ticket(g, price, live=False, balance=None):
+    """Entry, TP, SL and size as they should be typed into the platform. live: price is the platform's own. balance: closed balance, if known."""
+    m = E.MARKETS[g["market"]]
     f = lambda v: f"{v:,.{m['dp']}f}"
-    goal = g.get("target", 2)
+    risk = RISK if balance is None else E.risk_now(balance, BEGIN, RISK)
+    o, goal = E.order(g, price, risk), g.get("target", 2)
+    amount = lambda x: f"{x['size']:.{m['size_dp']}f} {m['unit']}"
     tp_sign, sl_sign = ("+", "-") if g["side"] == 1 else ("-", "+")
     lines = [f"Margin: Isolated, {o['lev']}x",
              "Order: Market",
              f"Side: {o['side']}",
-             f"Size: {o['size']:.{m['size_dp']}f} {m['unit']} (${RISK:.0f} risk)",
-             f"If your balance is below ${BEGIN - RISK / 2:,.0f}: {half['size']:.{m['size_dp']}f} {m['unit']} (${RISK / 2:.0f} risk)",
-             f"Take profit: {f(o['tp'])}",
-             f"Stop loss: {f(o['sl'])}",
-             "",
-             f"Those prices are for an entry at {f(price)}. If yours differs: TP = entry {tp_sign} {f(goal * g['stop'])}, SL = entry {sl_sign} {f(g['stop'])}.",
-             f"Check at full size: order value about ${o['value']:,.0f}, margin about ${o['margin']:,.0f}.",
-             f"Risk ${RISK:.0f} to make ${goal * RISK:.0f}. {E.NAMES[g['system']]['name']}."]
-    if g["system"] == "fvg":
-        lines.append(f"Close everything as soon as your equity reaches ${CLOSE_AT:,}, even if TP isn't hit.")
+             f"Size: {amount(o)} (${risk:.0f} risk)"]
+    if balance is None:
+        lines.append(f"If your balance is below ${BEGIN - RISK / 2:,.0f}: {amount(E.order(g, price, RISK / 2))} (${RISK / 2:.0f} risk)")
+    lines += [f"Take profit: {f(o['tp'])}",
+              f"Stop loss: {f(o['sl'])}",
+              "",
+              (f"Your platform's live price: {f(price)}. " if live else f"Platform price not available, so these are for an entry at {f(price)} on the scanner's own feed. ")
+              + f"If your entry differs: TP = entry {tp_sign} {f(goal * g['stop'])}, SL = entry {sl_sign} {f(g['stop'])}.",
+              f"Skip it if the price has moved more than {f(MAX_DRIFT * g['stop'])} from {f(price)}.",
+              f"Check: order value about ${o['value']:,.0f}, margin about ${o['margin']:,.0f}.",
+              f"Risk ${risk:.0f} to make ${goal * risk:.0f}. {E.NAMES[g['system']]['name']}.",
+              f"Level 2 passes when your equity touches ${P.PASS_AT:,}."]
     return f"{'BUY' if g['side'] == 1 else 'SELL'} {m['name']} ({g['market']})", "\n".join(lines)
 
 
-def alert(g, price):
-    title, body = ticket(g, price)
-    push(title + " now", body + "\nSkip it if you already have 2 trades open.")
+def alert(g, price, acct=None):
+    live = False
+    if P.KEY:
+        try:
+            bid, ask = P.quote(g["market"], price)
+            price, live = (ask if g["side"] == 1 else bid), True
+        except P.ReadError as e:
+            print("platform price:", e, flush=True)
+    title, body = ticket(g, price, live, acct and acct["balance"])
+    if acct is None:
+        body += "\nSkip it if you already have 2 trades open."
+    elif len(acct["trades"]) >= 2:
+        body = "SKIP THIS ONE: you already have 2 trades open.\n" + body
+    push(title + " now", body)
+
+
+def read_account(old, sent, now):
+    """Read the platform account and push what changed. Returns (account or None, encrypted state). Never raises, so signals always go on."""
+    private = old.get("private")
+    if not P.KEY:
+        return None, private
+    try:
+        a = P.account()
+    except Exception as e:
+        print("platform account:", e if isinstance(e, P.ReadError) else type(e).__name__, flush=True)
+        sent.setdefault("acct-down", now)
+        if now - sent["acct-down"] > 2 * 3600 and "acct-warned" not in sent:
+            try:
+                push("Platform account can't be read", "Trade alerts still work, but they show both sizes and account updates are off. The API key may have been removed.", 3)
+                sent["acct-warned"] = now
+            except Exception:
+                pass
+        return None, private
+    sent.pop("acct-down", None)
+    sent.pop("acct-warned", None)
+    try:
+        news, state = P.changes(a, P.unseal(private))
+        for title, body, priority in news:
+            push(title, body, priority)
+        private = P.seal(state)                      # saved only after every push worked, so failures retry
+    except Exception as e:
+        print("account update failed:", type(e).__name__, flush=True)
+    return a, private
 
 
 def main():
@@ -72,6 +115,7 @@ def main():
     fvg_open = old.get("fvg_open", {})               # alerted FVG trades still running, so each market has one at a time
     signals, sent, markets, errors = old.get("signals", []), old.get("sent", {}), old.get("markets", {}), {}
     down = old.get("down", {})
+    acct, private = read_account(old, sent, now)
 
     def grab(k):
         try:
@@ -112,7 +156,7 @@ def main():
             g["status"], g["why"] = "blocked", "An earlier FVG trade is still running in this market."
         if g.get("status") == "ready" and g["id"] not in sent and now - markets[g["market"]]["updated"] < 60:
             try:
-                alert(g, markets[g["market"]]["price"])
+                alert(g, markets[g["market"]]["price"], acct)
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
                 if g["system"] == "fvg":
                     fvg_open[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g["target"], t=int(now) // E.HOUR * E.HOUR + E.HOUR)
@@ -134,15 +178,32 @@ def main():
             print("push failed:", type(e).__name__, flush=True)
     sent = {k: t for k, t in sent.items() if now - t < 40 * 86400}
     with open(OUT, "w") as f:
-        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, fvg_open=fvg_open, fvg_start=E.FVG["start"],
+        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, fvg_open=fvg_open, fvg_start=E.FVG["start"], private=private,
                        meta=E.MARKETS, systems=E.NAMES, trigger=E.TRIGGER), f)
     print("scanned", {k: round(m["score"]["value"], 2) for k, m in markets.items()}, "signals", [(g["id"], g.get("status")) for g in signals[:4]], "errors", errors, "held", [k for k, m in markets.items() if m.get("held")])
     return 1 if failed or len(errors) == 2 else 0
 
 
 if __name__ == "__main__":
-    if "--test" in sys.argv:
-        px = E.fetch("BTC")
-        title, body = ticket(dict(market="BTC", system="score", side=-1, stop=3 * E.atr(px["h4"])[-1]), px["h4"][-1][4])
+    if "--test" in sys.argv:                         # public log: say only what works, never account values
+        k, acct = "XAU", None
+        feed = E.fetch(k)["h4"]
+        try:
+            acct = P.account()
+            print("TEST account: read ok, status", acct["status"], "| balance is the level start:", acct["balance"] == P.START, "| equity readable:", acct["equity"] is not None)
+        except Exception as e:
+            print("TEST account:", e if isinstance(e, P.ReadError) else type(e).__name__)
+        for m in E.MARKETS:
+            try:
+                bid, ask = P.quote(m, E.fetch(m)["h4"][-1][4])
+                print("TEST quote", m, bid, ask)
+            except Exception as e:
+                print("TEST quote", m, e if isinstance(e, P.ReadError) else type(e).__name__)
+        g, price, live = dict(market=k, system="score", side=-1, stop=3 * E.atr(feed)[-1]), feed[-1][4], False
+        try:
+            price, live = P.quote(k, price)[0], True
+        except Exception:
+            pass
+        title, body = ticket(g, price, live, acct and acct["balance"])
         push("TEST, not a real trade: " + title, body, 4)
     sys.exit(main())

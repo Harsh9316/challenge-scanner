@@ -27,6 +27,7 @@ jobs:
         id: scan
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MFP_KEY: ${{ secrets.MFP_KEY }}
           SITE_URL: https://harsh9316.github.io/challenge-scanner/
         run: python3 scan_once.py ${{ inputs.test && '--test' || '' }}
       - name: Save the results
