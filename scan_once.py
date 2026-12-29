@@ -7,6 +7,7 @@ OUT = os.environ.get("DATA_FILE", "data.json")
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 SITE = os.environ.get("SITE_URL", "")
 RISK, MAX_DRIFT = 100.0, 0.25
+CLOSE_AT = 5405          # Level 2: pass at $5,400 plus a $5 buffer
 HELD, HELD_WARN = "held-metals", 2 * 3600      # warn once a price gap has lasted this long
 
 
@@ -51,7 +52,7 @@ def ticket(g, price):
              f"Check: order value about ${o['value']:,.0f}, margin about ${o['margin']:,.0f}.",
              f"Risk ${RISK:.0f} to make ${goal * RISK:.0f}. {E.NAMES[g['system']]['name']}."]
     if g["system"] == "fvg":
-        lines.append("Close everything as soon as your equity reaches $5,255. Don't wait for TP.")
+        lines.append(f"Close everything as soon as your equity reaches ${CLOSE_AT:,}, even if TP isn't hit.")
     return f"{'BUY' if g['side'] == 1 else 'SELL'} {m['name']} ({g['market']})", "\n".join(lines)
 
 
