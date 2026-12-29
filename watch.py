@@ -161,7 +161,7 @@ def step(k, d, p, M, st, now, send):
     side = max(pr, key=pr.get)
     if pr[side] >= M["cut"] and not any(t["market"] == k and "R" not in t for t in st["trades"]):
         entry, stop = float(nxt.open.iloc[0]), STOP_ATR * float(atr(h).iloc[-1])
-        send(*message(k, side, entry, stop), 5)
+        send(*message(k, side, entry, stop), 2)            # low priority: shows in ntfy without ringing, as the user asked
         st["trades"].append(dict(market=k, side=side, entry=entry, stop=stop, bar=int(nxt.index[0].timestamp()), sent=int(now), model=round(pr[side], 3)))
     st["bars"][k], st["model"][k] = bar, {"buy": round(pr[1], 3), "sell": round(pr[-1], 3)}   # saved only after a successful alert, so failures retry
 
