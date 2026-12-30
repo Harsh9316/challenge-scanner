@@ -22,8 +22,10 @@ def push(title, body, priority=5):
 
 
 def status(g, a, price, now, held=None):
+    if g["system"] != "fvg" and g["system"] not in E.SYSTEMS:
+        return "expired", "This kind of alert was switched off."
     if g["system"] == "fvg":
-        if now > g["closed"] + E.FVG_WINDOW:
+        if now > g["closed"] + E.FVG["fresh"] + 1800:
             return "expired", "The entry window has closed."
     elif a["bar"] != g["bar"] or (now > g["closed"] + E.H4 and a["newer"]):
         return "expired", "The entry window has closed."
@@ -71,9 +73,9 @@ def alert(g, price, acct=None):
             print("platform price:", e, flush=True)
     title, body = ticket(g, price, live, acct and acct["balance"])
     if acct is None:
-        body += f"\nSkip it if you already have {E.MAX_OPEN} trades open."
-    elif len(acct["trades"]) >= E.MAX_OPEN:
-        body = f"SKIP THIS ONE: you already have {len(acct['trades'])} trades open.\n" + body
+        body += "\nSkip it if you already have 2 trades open."
+    elif len(acct["trades"]) >= 2:
+        body = "SKIP THIS ONE: you already have 2 trades open.\n" + body
     push(title + " now", body)
 
 
@@ -112,8 +114,7 @@ def main():
         with open(OUT) as f:
             old = json.load(f)
     now, failed = time.time(), False
-    running = old.get("running", {})                 # big candles and 4-hour breakouts alerted and either really open or still in their entry window, so each market has one at a time
-    fvg_open = old.get("fvg_open", {})               # the same for FVG trades, which have their own slot in each market
+    fvg_open = old.get("fvg_open", {})               # FVG trades alerted and either really open or still in their entry window, so each market has one at a time
     signals, sent, markets, errors = old.get("signals", []), old.get("sent", {}), old.get("markets", {}), {}
     down = old.get("down", {})
     acct, private = read_account(old, sent, now)
@@ -138,20 +139,18 @@ def main():
         sent.pop(f"down-{label}", None)
         for k in pair:
             r = markets[k] = {**E.analyse(k, data, now), "updated": now}
-            for slot, window in ((running, E.H4 - 900), (fvg_open, E.FVG_WINDOW)):
-                if k not in slot:
-                    continue
-                if acct is None:                 # platform not readable: assume the alert was taken, as before
-                    over = E.closed_out(slot[k], data[k]["h1"])
-                else:
-                    over = E.untaken(slot[k], now, [(1 if t["side"] == "long" else -1, t["opened_at"] / 1000) for t in acct["trades"] if t["symbol"] == k], window)
-                if over:
-                    del slot[k]
             for sy, cfg in E.SYSTEMS.items():
                 a, gid = r[sy], f"{k}-{sy}-{r[sy]['bar']}"
-                if a["signal"] and not r["held"] and not E.slot_taken(sy, k, a["bar"], running, signals) and not any(g["id"] == gid for g in signals):
+                if a["signal"] and not r["held"] and not any(g["id"] == gid for g in signals):
                     signals.insert(0, dict(id=gid, market=k, system=sy, side=a["signal"], bar=a["bar"], closed=E.close_time(k, sy, a["bar"]),
                                            price=a["close"], stop=cfg["stop_atr"] * a["atr"], seen=now))
+            if k in fvg_open:
+                if acct is None:                 # platform not readable: assume the alert was taken, as before
+                    over = E.fvg_closed(fvg_open[k], data[k]["h1"])
+                else:
+                    over = E.fvg_untaken(fvg_open[k], now, [(1 if t["side"] == "long" else -1, t["opened_at"] / 1000) for t in acct["trades"] if t["symbol"] == k])
+                if over:
+                    del fvg_open[k]
             if not r["held"] and k not in fvg_open:
                 for g in E.fvg_touches(k, data, now):
                     if not any(x["id"] == g["id"] for x in signals):
@@ -166,9 +165,8 @@ def main():
             try:
                 alert(g, markets[g["market"]]["price"], acct)
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
-                slot = running if g["system"] in E.ONE_SLOT else fvg_open if g["system"] == "fvg" else None
-                if slot is not None:
-                    slot[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g.get("target", 2), sent=int(now), t=int(now) // E.HOUR * E.HOUR + E.HOUR)
+                if g["system"] == "fvg":
+                    fvg_open[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g["target"], sent=int(now), t=int(now) // E.HOUR * E.HOUR + E.HOUR)
             except Exception as e:
                 failed = True
                 print("push failed:", type(e).__name__, flush=True)
@@ -184,7 +182,7 @@ def main():
             print("push failed:", type(e).__name__, flush=True)
     sent = {k: t for k, t in sent.items() if now - t < 40 * 86400}
     with open(OUT, "w") as f:
-        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, running=running, fvg_open=fvg_open, private=private,
+        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, fvg_open=fvg_open, fvg_start=E.FVG["start"], private=private,
                        meta=E.MARKETS, systems=E.NAMES, trigger=E.TRIGGER), f)
     print("scanned", {k: round(m["score"]["value"], 2) for k, m in markets.items()}, "signals", [(g["id"], g.get("status")) for g in signals[:4]], "errors", errors, "held", [k for k, m in markets.items() if m.get("held")])
     return 1 if failed or len(errors) == 2 else 0
