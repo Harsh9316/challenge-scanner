@@ -198,6 +198,13 @@ def fvg_closed(trade, bars):
                for b in bars if b[0] >= trade["t"])
 
 
+def fvg_untaken(trade, now, opened):
+    """True once an alerted FVG trade's entry window is over and no real trade was opened for it. opened: (side, time) of real open trades in that market."""
+    sent = trade.get("sent", trade["t"] - HOUR)
+    taken = any(side == trade["side"] and t >= sent - 900 for side, t in opened)
+    return not taken and now > sent + FVG["fresh"] + 1800
+
+
 def analyse(key, data, now):
     """Evaluate both systems on finished bars only."""
     m, p = data[key], data[MARKETS[key]["partner"]]

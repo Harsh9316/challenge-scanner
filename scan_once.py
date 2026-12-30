@@ -112,7 +112,7 @@ def main():
         with open(OUT) as f:
             old = json.load(f)
     now, failed = time.time(), False
-    fvg_open = old.get("fvg_open", {})               # alerted FVG trades still running, so each market has one at a time
+    fvg_open = old.get("fvg_open", {})               # FVG trades alerted and either really open or still in their entry window, so each market has one at a time
     signals, sent, markets, errors = old.get("signals", []), old.get("sent", {}), old.get("markets", {}), {}
     down = old.get("down", {})
     acct, private = read_account(old, sent, now)
@@ -142,8 +142,13 @@ def main():
                 if a["signal"] and not r["held"] and not any(g["id"] == gid for g in signals):
                     signals.insert(0, dict(id=gid, market=k, system=sy, side=a["signal"], bar=a["bar"], closed=E.close_time(k, sy, a["bar"]),
                                            price=a["close"], stop=cfg["stop_atr"] * a["atr"], seen=now))
-            if k in fvg_open and E.fvg_closed(fvg_open[k], data[k]["h1"]):
-                del fvg_open[k]
+            if k in fvg_open:
+                if acct is None:                 # platform not readable: assume the alert was taken, as before
+                    over = E.fvg_closed(fvg_open[k], data[k]["h1"])
+                else:
+                    over = E.fvg_untaken(fvg_open[k], now, [(1 if t["side"] == "long" else -1, t["opened_at"] / 1000) for t in acct["trades"] if t["symbol"] == k])
+                if over:
+                    del fvg_open[k]
             if not r["held"] and k not in fvg_open:
                 for g in E.fvg_touches(k, data, now):
                     if not any(x["id"] == g["id"] for x in signals):
@@ -159,7 +164,7 @@ def main():
                 alert(g, markets[g["market"]]["price"], acct)
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
                 if g["system"] == "fvg":
-                    fvg_open[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g["target"], t=int(now) // E.HOUR * E.HOUR + E.HOUR)
+                    fvg_open[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g["target"], sent=int(now), t=int(now) // E.HOUR * E.HOUR + E.HOUR)
             except Exception as e:
                 failed = True
                 print("push failed:", type(e).__name__, flush=True)
