@@ -111,7 +111,7 @@ def main():
         with open(OUT) as f:
             old = json.load(f)
     now, failed = time.time(), False
-    running = old.get("running", {})                 # 4-hour breakouts alerted and either really open or still in their entry window, so each market has one at a time
+    running = old.get("running", {})                 # big candles and 4-hour breakouts alerted and either really open or still in their entry window, so each market has one at a time
     signals, sent, markets, errors = old.get("signals", []), old.get("sent", {}), old.get("markets", {}), {}
     down = old.get("down", {})
     acct, private = read_account(old, sent, now)
@@ -145,7 +145,7 @@ def main():
                     del running[k]
             for sy, cfg in E.SYSTEMS.items():
                 a, gid = r[sy], f"{k}-{sy}-{r[sy]['bar']}"
-                if a["signal"] and not r["held"] and not (sy == E.SWING and k in running) and not any(g["id"] == gid for g in signals):
+                if a["signal"] and not r["held"] and not E.slot_taken(sy, k, a["bar"], running, signals) and not any(g["id"] == gid for g in signals):
                     signals.insert(0, dict(id=gid, market=k, system=sy, side=a["signal"], bar=a["bar"], closed=E.close_time(k, sy, a["bar"]),
                                            price=a["close"], stop=cfg["stop_atr"] * a["atr"], seen=now))
     for g in signals:
@@ -156,7 +156,7 @@ def main():
             try:
                 alert(g, markets[g["market"]]["price"], acct)
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
-                if g["system"] == E.SWING:
+                if g["system"] in E.ONE_SLOT:
                     running[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=2, sent=int(now), t=int(now) // E.HOUR * E.HOUR + E.HOUR)
             except Exception as e:
                 failed = True

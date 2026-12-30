@@ -13,10 +13,11 @@ MARKETS = {
     "ETH": dict(name="Ethereum", feed="ETHUSDT", partner="BTC", unit="ETH", dp=2, size_dp=3, lev=8),
 }
 SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY),
-           "swing": dict(name="4-hour breakout", stop_atr=2, bar=H4)}
+           "big": dict(name="Big candle", stop_atr=2, bar=H4), "swing": dict(name="4-hour breakout", stop_atr=2, bar=H4)}
 TRIGGER = 0.9
-# Alerts for this system stop in a market while its last trade there is running.
-SWING = "swing"
+# These two often fire on the same candle with the same stop, so they share one trade per market.
+ONE_SLOT = ("big", "swing")
+BIG_BODY, BIG_TREND = 2, 180                          # candle body in ATRs, and the trend length in 4-hour candles (30 trading days)
 MAX_OPEN = 3                                          # chosen by the user on 30 Dec 2026, with the switch from FVG to 4-hour breakouts
 NAMES = {**SYSTEMS, "fvg": dict(name="4-hour FVG", bar=H4)}     # FVG alerts were switched off; the name is kept for old records
 
@@ -184,6 +185,26 @@ def breakout(bars):
     return out
 
 
+def big_candle(bars, partner):
+    """(signal, trend, size needed next) for the last bar: an open-to-close move above BIG_BODY times the ATR before it, with the 30-day trend of both markets."""
+    if len(bars) <= BIG_TREND + 1 or not partner:
+        return 0, 0, None
+    a, old = atr(bars), bars[-1 - BIG_TREND]
+    then = [b[4] for b in partner if b[0] <= old[0]]
+    if not then:
+        return 0, 0, None
+    own = bars[-1][4] - old[4]
+    other = [b[4] for b in partner if b[0] <= bars[-1][0]][-1] - then[-1]
+    trend = 1 if own > 0 and other > 0 else -1 if own < 0 and other < 0 else 0
+    body = bars[-1][4] - bars[-1][1]
+    return (trend if trend * body > BIG_BODY * a[-2] else 0), trend, BIG_BODY * a[-1]
+
+
+def slot_taken(system, market, bar, running, signals):
+    """Is this market's shared trade already running, or already signalled on this candle?"""
+    return system in ONE_SLOT and (market in running or any(g["market"] == market and g["system"] in ONE_SLOT and g["bar"] == bar for g in signals))
+
+
 def closed_out(trade, bars):
     """Has an alerted trade reached its stop or target since the hour it was sent?"""
     s, en, r = trade["side"], trade["entry"], trade["stop"]
@@ -203,7 +224,7 @@ def analyse(key, data, now):
     done = lambda k, s, bars: [b for b in bars if close_time(k, s, b[0]) <= now]
     h, hp, d = done(key, "score", m["h4"]), done(MARKETS[key]["partner"], "score", p["h4"]), done(key, "breakout", m["d1"])
     sc = score_series(h, hp)
-    br, sw = breakout(d), breakout(h)
+    br, sw, big = breakout(d), breakout(h), big_candle(h, hp)
     hi, lo = max(b[2] for b in d[-20:]), min(b[3] for b in d[-20:])
     hi4, lo4 = max(b[2] for b in h[-20:]), min(b[3] for b in h[-20:])
     gaps = [x["held"] for x in (m, p) if x.get("held")]                   # the score uses both markets, so a gap in either holds both
@@ -214,7 +235,10 @@ def analyse(key, data, now):
                    newer=m["h4"][-1][0] > h[-1][0]),
         breakout=dict(signal=br[-1][0], trend=br[-1][1], high=hi, low=lo, atr=atr(d)[-1], bar=d[-1][0], close=d[-1][4],
                       newer=m["d1"][-1][0] > d[-1][0]),
-        swing=dict(signal=sw[-1][0], trend=sw[-1][1], high=hi4, low=lo4, atr=atr(h)[-1], bar=h[-1][0], close=h[-1][4],
+        big=dict(signal=big[0], trend=big[1], need=big[2], move=m["h4"][-1][4] - m["h4"][-1][1], atr=atr(h)[-1], bar=h[-1][0], close=h[-1][4],
+                 newer=m["h4"][-1][0] > h[-1][0]),
+        # Buys only: 4-hour breakout sells had no edge in 2020-2026.
+        swing=dict(signal=max(0, sw[-1][0]), trend=sw[-1][1], high=hi4, low=lo4, atr=atr(h)[-1], bar=h[-1][0], close=h[-1][4],
                    newer=m["h4"][-1][0] > h[-1][0]),
         chart=[[b[0], b[4]] for b in m["h4"][-120:]],
     )

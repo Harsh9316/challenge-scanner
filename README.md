@@ -3,7 +3,7 @@ Scans gold, silver, BTC and ETH about every 10 minutes with GitHub Actions, send
 
 - `engine.py`: strategy rules and price feeds. `scan_once.py`: one scan. `docs/index.html`: the dashboard. Results are saved on the `watch` branch.
 - The alert channel is the repository secret `NTFY_TOPIC`. Trades and balance stay in the browser and are never uploaded.
-- Three systems, all 1:2: 4-hour score, daily breakout, 4-hour breakout (`SYSTEMS` in `engine.py`). At most 3 trades open. FVG alerts were switched off on 30 Dec 2026.
+- Four systems, all 1:2: 4-hour score, daily breakout, big candle, 4-hour breakout buys (`SYSTEMS` in `engine.py`). The last two share one trade per market. 4-hour breakout sells were replaced by the big candle rule on 30 Dec 2026. At most 3 trades open. FVG alerts were switched off on 30 Dec 2026.
 - `mfp.py`: read-only link to the trading platform (repository secret `MFP_KEY`) for live prices, position size and account messages. Account state in `data.json` is encrypted.
 - It never places trades. Not financial advice.
 
