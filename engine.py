@@ -36,8 +36,8 @@ def _binance(sym, interval, limit=1000):
     return [(r[0] // 1000, *map(float, r[1:5])) for r in rows]
 
 
-def _chart(sym, interval, rng):
-    return _get(f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}")["chart"]["result"][0]
+def _chart(sym, interval, rng, host="query1"):
+    return _get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}?range={rng}&interval={interval}")["chart"]["result"][0]
 
 
 def _yahoo(sym, interval, rng):
@@ -84,6 +84,27 @@ def missing_since(bars, now):
     return None
 
 
+def _hours(sym):
+    """Hourly futures candles: (raw answer, bars, held). The feed sometimes leaves out recent hours, so an incomplete answer is asked for again."""
+    best = None
+    for i, (host, rng) in enumerate((("query1", "180d"), ("query2", "180d"), ("query1", "181d"), ("query2", "182d"))):
+        if i:
+            time.sleep(2)
+        try:
+            r = _chart(sym, "60m", rng, host)
+            bars = _bars(r)
+            held = missing_since(bars, time.time())
+        except Exception:
+            if best is None and i == 3:
+                raise
+            continue
+        if held is None:
+            return r, bars, None
+        if best is None or held > best[2]:
+            best = r, bars, held
+    return best
+
+
 def fetch(key):
     """Return {'h4': bars, 'd1': bars}; the last bar of each may still be forming. Futures add 'held' (see missing_since) and the live 'quote'."""
     f = MARKETS[key]["feed"]
@@ -91,9 +112,8 @@ def fetch(key):
         daily = {}
         for b in _yahoo(f, "1d", "5y"):
             daily[b[0] - b[0] % DAY] = b
-        r = _chart(f, "60m", "180d")
-        hours = _bars(r)
-        return dict(h4=group(hours, H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())], held=missing_since(hours, time.time()), h1=hours[-200:],
+        r, hours, held = _hours(f)
+        return dict(h4=group(hours, H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())], held=held, h1=hours[-200:],
                     quote=r["meta"].get("regularMarketPrice"))
     return dict(h4=_binance(f, "4h"), d1=_binance(f, "1d"), h1=_binance(f, "1h", 200))
 

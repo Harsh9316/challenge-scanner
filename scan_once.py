@@ -171,13 +171,10 @@ def main():
     if "Gold and silver" not in errors:
         held = markets["XAU"].get("held")
         try:
-            if held and now - held > HELD_WARN and HELD not in sent:
+            if held and now - held > HELD_WARN and now - sent.get(HELD, 0) >= 86400:     # at most one message a day
                 push("Gold and silver signals are on hold", E.held_text(held) + " Signals restart on their own when prices are complete again. "
                      "This is normal on a US market holiday. Bitcoin and Ethereum are not affected.", 4)
                 sent[HELD] = now
-            elif not held and HELD in sent:
-                push("Gold and silver signals are back on", "Prices are complete again. Nothing to do.", 3)
-                del sent[HELD]
         except Exception as e:
             failed = True
             print("push failed:", type(e).__name__, flush=True)
