@@ -12,11 +12,13 @@ MARKETS = {
     "BTC": dict(name="Bitcoin", feed="BTCUSDT", partner="ETH", unit="BTC", dp=1, size_dp=4, lev=10),
     "ETH": dict(name="Ethereum", feed="ETHUSDT", partner="BTC", unit="ETH", dp=2, size_dp=3, lev=8),
 }
-SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY)}
+SYSTEMS = {"score": dict(name="4-hour score", stop_atr=3, bar=H4), "breakout": dict(name="Daily breakout", stop_atr=2, bar=DAY),
+           "swing": dict(name="4-hour breakout", stop_atr=2, bar=H4)}
 TRIGGER = 0.9
-# Fair Value Gap trades run next to the plan to cut the chance of running out of time. Start: 28 Dec 2026, chosen by the user.
-FVG = dict(name="4-hour FVG", start=int(datetime(2026, 12, 28, tzinfo=INDIA).timestamp()), target=4, valid=96 * HOUR, fresh=2 * HOUR, min_stop=1)
-NAMES = {**SYSTEMS, "fvg": dict(name=FVG["name"], bar=H4)}
+# Alerts for this system stop in a market while its last trade there is running.
+SWING = "swing"
+MAX_OPEN = 3                                          # chosen by the user on 30 Dec 2026, with the switch from FVG to 4-hour breakouts
+NAMES = {**SYSTEMS, "fvg": dict(name="4-hour FVG", bar=H4)}     # FVG alerts were switched off; the name is kept for old records
 
 
 def _get(url):
@@ -121,7 +123,7 @@ def fetch(key):
 def close_time(key, system, start):
     """When a bar is final. Futures get extra time because the free feed is delayed."""
     futures = MARKETS[key]["feed"].endswith("=F")
-    if system == "score":
+    if system != "breakout":
         return start + H4 + (12 * 60 if futures else 20)
     return start + (22 * 3600 + 15 * 60 if futures else DAY + 20)
 
@@ -169,7 +171,7 @@ def score_signals(s):
 
 
 def breakout(bars):
-    """Per-bar (signal, trend, 20-day high, 20-day low); levels exclude the bar itself."""
+    """Per-bar (signal, trend, 20-bar high, 20-bar low); levels exclude the bar itself. Used on daily and on 4-hour bars."""
     c = [b[4] for b in bars]
     e50, e200, out = ema(c, 2 / 51), ema(c, 2 / 201), []
     for i in range(len(bars)):
@@ -182,57 +184,28 @@ def breakout(bars):
     return out
 
 
-def fvg_orders(bars):
-    """Gaps left by 3-candle moves on the trend side of the 200-candle average: (time known, side, entry level, stop distance)."""
-    a, e, out = atr(bars), ema([b[4] for b in bars], 2 / 201), []
-    for i in range(340, len(bars)):
-        (_, _, h0, l0, _), (_, _, h1, l1, _), (t, _, h, l, c) = bars[i - 2:i + 1]
-        for side in (1, -1):
-            gap = l - h0 if side == 1 else l0 - h
-            if gap > 0.1 * a[i] and side * (c - e[i]) > 0:
-                level = l if side == 1 else h
-                far = (min(l0, l1) if side == 1 else max(h0, h1)) - side * 0.1 * a[i]
-                stop = side * (level - far)
-                if stop >= FVG["min_stop"] * a[i]:       # tighter stops lost money in tests: normal noise hits them
-                    out.append((t + H4, side, level, stop))
-    return out
-
-
-def fvg_touches(key, data, now):
-    """FVG levels that price has just reached for the first time, newest gap first."""
-    m, out = data[key], []
-    done = [b for b in m["h4"] if close_time(key, "score", b[0]) <= now]
-    for t, side, level, stop in fvg_orders(done):
-        if t + FVG["valid"] <= now:
-            continue
-        hit = next((b[0] for b in m["h1"] if t <= b[0] < t + FVG["valid"] and (b[3] <= level if side == 1 else b[2] >= level)), None)
-        if hit is not None and hit > now - FVG["fresh"] and hit >= FVG["start"]:
-            out.append(dict(id=f"{key}-fvg-{t}-{side}", market=key, system="fvg", side=side, bar=t, closed=hit, price=level, stop=stop, target=FVG["target"]))
-    return out[::-1]
-
-
-def fvg_closed(trade, bars):
-    """Has an alerted FVG trade reached its stop or target since the hour it was sent?"""
+def closed_out(trade, bars):
+    """Has an alerted trade reached its stop or target since the hour it was sent?"""
     s, en, r = trade["side"], trade["entry"], trade["stop"]
     return any((b[3] <= en - r or b[2] >= en + trade["target"] * r) if s == 1 else (b[2] >= en + r or b[3] <= en - trade["target"] * r)
                for b in bars if b[0] >= trade["t"])
 
 
-def fvg_untaken(trade, now, opened):
-    """True once an alerted FVG trade's entry window is over and no real trade was opened for it. opened: (side, time) of real open trades in that market."""
-    sent = trade.get("sent", trade["t"] - HOUR)
-    taken = any(side == trade["side"] and t >= sent - 900 for side, t in opened)
-    return not taken and now > sent + FVG["fresh"] + 1800
+def untaken(trade, now, opened):
+    """True once an alerted trade's entry window is over and no real trade was opened for it. opened: (side, time) of real open trades in that market."""
+    taken = any(side == trade["side"] and t >= trade["sent"] - 900 for side, t in opened)
+    return not taken and now > trade["sent"] + H4 - 900
 
 
 def analyse(key, data, now):
-    """Evaluate both systems on finished bars only."""
+    """Evaluate all systems on finished bars only."""
     m, p = data[key], data[MARKETS[key]["partner"]]
     done = lambda k, s, bars: [b for b in bars if close_time(k, s, b[0]) <= now]
     h, hp, d = done(key, "score", m["h4"]), done(MARKETS[key]["partner"], "score", p["h4"]), done(key, "breakout", m["d1"])
     sc = score_series(h, hp)
-    br = breakout(d)
+    br, sw = breakout(d), breakout(h)
     hi, lo = max(b[2] for b in d[-20:]), min(b[3] for b in d[-20:])
+    hi4, lo4 = max(b[2] for b in h[-20:]), min(b[3] for b in h[-20:])
     gaps = [x["held"] for x in (m, p) if x.get("held")]                   # the score uses both markets, so a gap in either holds both
     return dict(
         held=min(gaps) if gaps else None,
@@ -241,6 +214,8 @@ def analyse(key, data, now):
                    newer=m["h4"][-1][0] > h[-1][0]),
         breakout=dict(signal=br[-1][0], trend=br[-1][1], high=hi, low=lo, atr=atr(d)[-1], bar=d[-1][0], close=d[-1][4],
                       newer=m["d1"][-1][0] > d[-1][0]),
+        swing=dict(signal=sw[-1][0], trend=sw[-1][1], high=hi4, low=lo4, atr=atr(h)[-1], bar=h[-1][0], close=h[-1][4],
+                   newer=m["h4"][-1][0] > h[-1][0]),
         chart=[[b[0], b[4]] for b in m["h4"][-120:]],
     )
 
