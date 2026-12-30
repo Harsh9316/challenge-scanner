@@ -19,7 +19,10 @@ TRIGGER = 0.9
 ONE_SLOT = ("big", "swing")
 BIG_BODY, BIG_TREND = 2, 180                          # candle body in ATRs, and the trend length in 4-hour candles (30 trading days)
 MAX_OPEN = 3                                          # chosen by the user on 30 Dec 2026, with the switch from FVG to 4-hour breakouts
-NAMES = {**SYSTEMS, "fvg": dict(name="4-hour FVG", bar=H4)}     # FVG alerts were switched off; the name is kept for old records
+# Fair Value Gap trades: a real alert when price first returns to a gap. Switched back on by the user on 30 Dec 2026.
+FVG = dict(name="4-hour FVG", target=4, valid=96 * HOUR, fresh=2 * HOUR, min_stop=1)
+FVG_WINDOW = FVG["fresh"] + 1800                      # how long after the touch an alert can still be taken
+NAMES = {**SYSTEMS, "fvg": dict(name=FVG["name"], bar=H4)}
 
 
 def _get(url):
@@ -205,6 +208,35 @@ def slot_taken(system, market, bar, running, signals):
     return system in ONE_SLOT and (market in running or any(g["market"] == market and g["system"] in ONE_SLOT and g["bar"] == bar for g in signals))
 
 
+def fvg_orders(bars):
+    """Gaps left by 3-candle moves on the trend side of the 200-candle average: (time known, side, entry level, stop distance)."""
+    a, e, out = atr(bars), ema([b[4] for b in bars], 2 / 201), []
+    for i in range(340, len(bars)):
+        (_, _, h0, l0, _), (_, _, h1, l1, _), (t, _, h, l, c) = bars[i - 2:i + 1]
+        for side in (1, -1):
+            gap = l - h0 if side == 1 else l0 - h
+            if gap > 0.1 * a[i] and side * (c - e[i]) > 0:
+                level = l if side == 1 else h
+                far = (min(l0, l1) if side == 1 else max(h0, h1)) - side * 0.1 * a[i]
+                stop = side * (level - far)
+                if stop >= FVG["min_stop"] * a[i]:       # tighter stops lost money in tests: normal noise hits them
+                    out.append((t + H4, side, level, stop))
+    return out
+
+
+def fvg_touches(key, data, now):
+    """FVG levels that price has just reached for the first time, newest gap first."""
+    m, out = data[key], []
+    done = [b for b in m["h4"] if close_time(key, "score", b[0]) <= now]
+    for t, side, level, stop in fvg_orders(done):
+        if t + FVG["valid"] <= now:
+            continue
+        hit = next((b[0] for b in m["h1"] if t <= b[0] < t + FVG["valid"] and (b[3] <= level if side == 1 else b[2] >= level)), None)
+        if hit is not None and hit > now - FVG["fresh"]:
+            out.append(dict(id=f"{key}-fvg-{t}-{side}", market=key, system="fvg", side=side, bar=t, closed=hit, price=level, stop=stop, target=FVG["target"]))
+    return out[::-1]
+
+
 def closed_out(trade, bars):
     """Has an alerted trade reached its stop or target since the hour it was sent?"""
     s, en, r = trade["side"], trade["entry"], trade["stop"]
@@ -212,10 +244,10 @@ def closed_out(trade, bars):
                for b in bars if b[0] >= trade["t"])
 
 
-def untaken(trade, now, opened):
+def untaken(trade, now, opened, window=H4 - 900):
     """True once an alerted trade's entry window is over and no real trade was opened for it. opened: (side, time) of real open trades in that market."""
     taken = any(side == trade["side"] and t >= trade["sent"] - 900 for side, t in opened)
-    return not taken and now > trade["sent"] + H4 - 900
+    return not taken and now > trade["sent"] + window
 
 
 def analyse(key, data, now):

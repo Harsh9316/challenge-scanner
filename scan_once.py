@@ -23,8 +23,9 @@ def push(title, body, priority=5):
 
 def status(g, a, price, now, held=None):
     if g["system"] == "fvg":
-        return "expired", "FVG alerts were switched off."
-    if a["bar"] != g["bar"] or (now > g["closed"] + E.H4 and a["newer"]):
+        if now > g["closed"] + E.FVG_WINDOW:
+            return "expired", "The entry window has closed."
+    elif a["bar"] != g["bar"] or (now > g["closed"] + E.H4 and a["newer"]):
         return "expired", "The entry window has closed."
     if held:
         return "blocked", "On hold: " + E.held_text(held)
@@ -112,6 +113,7 @@ def main():
             old = json.load(f)
     now, failed = time.time(), False
     running = old.get("running", {})                 # big candles and 4-hour breakouts alerted and either really open or still in their entry window, so each market has one at a time
+    fvg_open = old.get("fvg_open", {})               # the same for FVG trades, which have their own slot in each market
     signals, sent, markets, errors = old.get("signals", []), old.get("sent", {}), old.get("markets", {}), {}
     down = old.get("down", {})
     acct, private = read_account(old, sent, now)
@@ -136,28 +138,37 @@ def main():
         sent.pop(f"down-{label}", None)
         for k in pair:
             r = markets[k] = {**E.analyse(k, data, now), "updated": now}
-            if k in running:
+            for slot, window in ((running, E.H4 - 900), (fvg_open, E.FVG_WINDOW)):
+                if k not in slot:
+                    continue
                 if acct is None:                 # platform not readable: assume the alert was taken, as before
-                    over = E.closed_out(running[k], data[k]["h1"])
+                    over = E.closed_out(slot[k], data[k]["h1"])
                 else:
-                    over = E.untaken(running[k], now, [(1 if t["side"] == "long" else -1, t["opened_at"] / 1000) for t in acct["trades"] if t["symbol"] == k])
+                    over = E.untaken(slot[k], now, [(1 if t["side"] == "long" else -1, t["opened_at"] / 1000) for t in acct["trades"] if t["symbol"] == k], window)
                 if over:
-                    del running[k]
+                    del slot[k]
             for sy, cfg in E.SYSTEMS.items():
                 a, gid = r[sy], f"{k}-{sy}-{r[sy]['bar']}"
                 if a["signal"] and not r["held"] and not E.slot_taken(sy, k, a["bar"], running, signals) and not any(g["id"] == gid for g in signals):
                     signals.insert(0, dict(id=gid, market=k, system=sy, side=a["signal"], bar=a["bar"], closed=E.close_time(k, sy, a["bar"]),
                                            price=a["close"], stop=cfg["stop_atr"] * a["atr"], seen=now))
+            if not r["held"] and k not in fvg_open:
+                for g in E.fvg_touches(k, data, now):
+                    if not any(x["id"] == g["id"] for x in signals):
+                        signals.insert(0, dict(g, seen=now))
     for g in signals:
         if g["market"] in markets:
             g["status"], g["why"] = status(g, markets[g["market"]].get(g["system"]), markets[g["market"]]["price"], now,
                                            markets[g["market"]].get("held"))
+        if g["system"] == "fvg" and g["market"] in fvg_open and g["id"] not in sent and g.get("status") == "ready":
+            g["status"], g["why"] = "blocked", "An earlier FVG trade is still running in this market."
         if g.get("status") == "ready" and g["id"] not in sent and now - markets[g["market"]]["updated"] < 60:
             try:
                 alert(g, markets[g["market"]]["price"], acct)
                 sent[g["id"]] = now              # recorded only after a successful push, so failures retry
-                if g["system"] in E.ONE_SLOT:
-                    running[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=2, sent=int(now), t=int(now) // E.HOUR * E.HOUR + E.HOUR)
+                slot = running if g["system"] in E.ONE_SLOT else fvg_open if g["system"] == "fvg" else None
+                if slot is not None:
+                    slot[g["market"]] = dict(side=g["side"], entry=markets[g["market"]]["price"], stop=g["stop"], target=g.get("target", 2), sent=int(now), t=int(now) // E.HOUR * E.HOUR + E.HOUR)
             except Exception as e:
                 failed = True
                 print("push failed:", type(e).__name__, flush=True)
@@ -173,7 +184,7 @@ def main():
             print("push failed:", type(e).__name__, flush=True)
     sent = {k: t for k, t in sent.items() if now - t < 40 * 86400}
     with open(OUT, "w") as f:
-        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, running=running, private=private,
+        json.dump(dict(last_ok=now if len(errors) < 2 else old.get("last_ok"), errors=errors, down=down, markets=markets, signals=signals[:60], sent=sent, running=running, fvg_open=fvg_open, private=private,
                        meta=E.MARKETS, systems=E.NAMES, trigger=E.TRIGGER), f)
     print("scanned", {k: round(m["score"]["value"], 2) for k, m in markets.items()}, "signals", [(g["id"], g.get("status")) for g in signals[:4]], "errors", errors, "held", [k for k, m in markets.items() if m.get("held")])
     return 1 if failed or len(errors) == 2 else 0
