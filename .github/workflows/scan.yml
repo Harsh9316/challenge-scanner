@@ -8,6 +8,10 @@ on:
         description: Send a test phone alert
         type: boolean
         default: false
+      positions:
+        description: Only send the open trades to the phone, silently
+        type: boolean
+        default: false
 permissions:
   contents: write
 concurrency:
@@ -29,7 +33,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           MFP_KEY: ${{ secrets.MFP_KEY }}
           SITE_URL: https://harsh9316.github.io/challenge-scanner/
-        run: python3 scan_once.py ${{ inputs.test && '--test' || '' }}
+        run: python3 scan_once.py ${{ inputs.positions && '--positions' || inputs.test && '--test' || '' }}
       - name: Save the results
         if: always() && steps.scan.outcome != 'skipped'
         run: |

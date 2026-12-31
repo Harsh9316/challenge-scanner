@@ -189,6 +189,14 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--positions" in sys.argv:                    # sends the open trades to the phone, silently; the public log only says whether it worked
+        try:
+            push(*P.report(P.account()), 2)
+            print("positions sent")
+        except Exception as e:
+            print("positions:", e if isinstance(e, P.ReadError) else type(e).__name__)
+            sys.exit(1)
+        sys.exit(0)
     if "--test" in sys.argv:                         # public log: say only what works, never account values
         k, acct = "XAU", None
         feed = E.fetch(k)["h4"]

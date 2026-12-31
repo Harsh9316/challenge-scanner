@@ -52,6 +52,30 @@ def closed(account_id):
     return {p["id"]: p for p in get("/v1/positions", account_id=account_id, status="closed", limit=20)}
 
 
+def report(a):
+    """Phone text with the real numbers of every open trade, and what is left if every stop loss is hit. For the phone only, never for the log."""
+    exits = {(o["symbol"], o.get("bracket_role")): o.get("trigger_price") for o in get("/v1/orders", account_id=a["id"], status="working")}
+    usd = lambda v: f"{'+' if v >= 0 else '-'}${abs(v):,.2f}"
+    lines, worst, unprotected = [f"Balance ${a['balance']:,.2f}" + ("" if a["equity"] is None else f", equity ${a['equity']:,.2f}")], a["balance"], []
+    for t in a["trades"]:
+        sign, sym = 1 if t["side"] == "long" else -1, t["symbol"]
+        at = lambda role: (lambda p: "none" if p is None else f"{p:,.10g} ({usd(sign * (p - t['entry_price']) * t['size'])})")(exits.get((sym, role)))
+        sl = exits.get((sym, "stop_loss"))
+        if sl is None:
+            unprotected.append(sym)
+        else:
+            worst += min(0, sign * (sl - t["entry_price"]) * t["size"])
+        lines += ["", f"{'BUY' if sign == 1 else 'SELL'} {t['size']:g} {sym} at {t['entry_price']:,.10g}, {t['leverage']}x", f"SL {at('stop_loss')}", f"TP {at('take_profit')}"]
+    lines.append("")
+    if not a["trades"]:
+        lines.append("No open trades.")
+    elif unprotected:
+        lines.append(f"NO STOP LOSS on {', '.join(unprotected)}. Set one now.")
+    else:
+        lines.append(f"If every SL is hit: about ${worst:,.0f} before fees, {'$%d above' % (worst - FAIL_AT) if worst > FAIL_AT else 'BELOW'} the ${FAIL_AT:,} fail line.")
+    return "Your positions", "\n".join(lines)
+
+
 def _openssl(flags, data):
     env = {**os.environ, "MFP_KEY": KEY}
     return subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-a", "-A", "-pass", "env:MFP_KEY", *flags], input=data, env=env,

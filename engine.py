@@ -1,6 +1,7 @@
 """Strategy rules and price feeds. Standard library only."""
 import json, time, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from statistics import median
 from zoneinfo import ZoneInfo
 
 HOUR, H4, DAY = 3600, 4 * 3600, 86400
@@ -47,7 +48,8 @@ def _yahoo(sym, interval, rng):
 
 def _bars(r):
     q = r["indicators"]["quote"][0]
-    return [b for b in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"]) if None not in b]
+    # Besides empty values, the feed sometimes sends zeros for a candle it has not filled in yet. One such candle made stops 3-4 times too wide.
+    return [b for b in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"]) if None not in b and min(b[1:]) > 0]
 
 
 def group(bars, size):
@@ -67,6 +69,34 @@ def futures_open(t):
     d = datetime.fromtimestamp(t, NEW_YORK)
     w, h = d.weekday(), d.hour
     return h != 17 and (w < 4 or (w == 4 and h < 17) or (w == 6 and h >= 18))
+
+
+def sessions(hours):
+    """Daily futures candles (18:00 to 17:00 New York) built from hourly ones, dated like the feed's own daily candles."""
+    out = []
+    for t, o, h, l, c in hours:
+        if not futures_open(t):
+            continue
+        d = datetime.fromtimestamp(t, NEW_YORK) + timedelta(hours=6)
+        k = int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
+        if out and out[-1][0] == k:
+            p = out[-1]
+            out[-1] = (k, p[1], max(p[2], h), min(p[3], l), c)
+        else:
+            out.append((k, o, h, l, c))
+    return out
+
+
+def daily_candles(feed, hours):
+    """The feed's daily candles for older days, then days built from hourly candles.
+
+    The feed's own recent days can't be trusted: some arrive as zeros, and most silver days show less than half of the real range.
+    Older days are scaled to the hourly prices, so there is no step where the two meet.
+    """
+    days, old = sessions(hours)[1:], {b[0] - b[0] % DAY: b for b in feed}       # the first day may have started before the hourly candles
+    both = [d[4] / old[d[0]][4] for d in days if d[0] in old]
+    f = median(both) if both else 1
+    return [(k, *(v * f for v in b[1:])) for k, b in sorted(old.items()) if not days or k < days[0][0]] + days
 
 
 def missing_since(bars, now):
@@ -110,11 +140,9 @@ def fetch(key):
     """Return {'h4': bars, 'd1': bars}; the last bar of each may still be forming. Futures add 'held' (see missing_since) and the live 'quote'."""
     f = MARKETS[key]["feed"]
     if f.endswith("=F"):
-        daily = {}
-        for b in _yahoo(f, "1d", "5y"):
-            daily[b[0] - b[0] % DAY] = b
+        feed = _yahoo(f, "1d", "5y")
         r, hours, held = _hours(f)
-        return dict(h4=group(hours, H4), d1=[(k, *b[1:]) for k, b in sorted(daily.items())], held=held, h1=hours[-200:],
+        return dict(h4=group(hours, H4), d1=daily_candles(feed, hours), held=held, h1=hours[-200:],
                     quote=r["meta"].get("regularMarketPrice"))
     return dict(h4=_binance(f, "4h"), d1=_binance(f, "1d"), h1=_binance(f, "1h", 200))
 
